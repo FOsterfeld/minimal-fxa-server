@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,11 @@ import (
 	"github.com/ahyattdev/minimal-fxa-server/auth"
 	"github.com/ahyattdev/minimal-fxa-server/database"
 	"gorm.io/gorm"
+)
+
+const (
+	stateCookieName = "fxa_oidc_state"
+	stateTTL        = 10 * time.Minute
 )
 
 // Provider implements OIDC authentication
@@ -141,6 +147,19 @@ func (p *Provider) Authenticate(ctx context.Context, username, password string) 
 	return nil, fmt.Errorf("OIDC does not support direct authentication - use HandleLogin for redirect")
 }
 
+// stateCookie returns the cookie holding the state of a sign-in in progress
+func (p *Provider) stateCookie(state string, maxAge int) *http.Cookie {
+	return &http.Cookie{
+		Name:     stateCookieName,
+		Value:    state,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(p.config.RedirectURL, "https://"),
+		SameSite: http.SameSiteLaxMode, // Sent on the redirect back from the provider
+		MaxAge:   maxAge,
+	}
+}
+
 // HandleLogin redirects to the OIDC provider
 func (p *Provider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	p.metaMutex.RLock()
@@ -161,13 +180,17 @@ func (p *Provider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	oidcState := &database.OIDCState{
 		State:     state,
 		CreatedAt: time.Now(),
-		ExpiresAt: time.Now().Add(10 * time.Minute),
+		ExpiresAt: time.Now().Add(stateTTL),
 	}
 	if err := p.db.Create(oidcState).Error; err != nil {
 		slog.Error("Failed to store OIDC state", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+
+	// Bind the state to this browser, so that nobody can finish their own
+	// sign-in in someone else's
+	http.SetCookie(w, p.stateCookie(state, int(stateTTL.Seconds())))
 
 	// Build authorization URL
 	authURL, _ := url.Parse(meta.AuthorizationEndpoint)
@@ -196,6 +219,13 @@ func (p *Provider) HandleCallback(w http.ResponseWriter, r *http.Request) (*auth
 	if code == "" {
 		return nil, fmt.Errorf("missing authorization code")
 	}
+
+	// The state must come back to the browser that started the sign-in
+	cookie, err := r.Cookie(stateCookieName)
+	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {
+		return nil, fmt.Errorf("sign-in was not started in this browser")
+	}
+	http.SetCookie(w, p.stateCookie("", -1))
 
 	// Verify and consume state from database
 	var oidcState database.OIDCState
